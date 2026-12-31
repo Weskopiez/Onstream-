@@ -24,6 +24,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 
 class MediaRepository(
@@ -83,7 +84,7 @@ class MediaRepository(
     val streamFlixState: StateFlow<StreamFlixBackendState> = _streamFlixState.asStateFlow()
 
     private val metaCache = ConcurrentHashMap<String, MediaItem>()
-    private val fetchedMetaIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val fetchedMetaIds: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
     @Volatile
     private var syncInProgress = false
 
@@ -350,7 +351,9 @@ class MediaRepository(
                     earlyPublished = true
                     val merged = linkedMapOf<String, MediaItem>()
                     (movies + series).forEach { item ->
-                        merged.putIfAbsent(item.id, metaCache[item.id] ?: item)
+                        if (!merged.containsKey(item.id)) {
+                            merged[item.id] = metaCache[item.id] ?: item
+                        }
                     }
                     val firstList = merged.values.toList()
                     val firstRails = buildRails(
@@ -403,7 +406,9 @@ class MediaRepository(
 
             val mergedById = linkedMapOf<String, MediaItem>()
             (popularMovies + popularTv + newMovies + topMovies + topTv).forEach { item ->
-                mergedById.putIfAbsent(item.id, metaCache[item.id] ?: item)
+                if (!mergedById.containsKey(item.id)) {
+                    mergedById[item.id] = metaCache[item.id] ?: item
+                }
             }
 
             val newRails = buildRails(
