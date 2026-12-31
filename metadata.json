@@ -1,0 +1,6 @@
+{
+  "name": "OnStream TV",
+  "description": "OnStream TV streaming app with modern TV & mobile interface, trending rails, category navigation, search, and video playback.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

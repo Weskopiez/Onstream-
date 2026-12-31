@@ -1,0 +1,16 @@
+{
+  "name": "streamflix-vixsrc-backend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "streamflix_vixsrc_backend.mjs",
+  "scripts": {
+    "start": "node streamflix_vixsrc_backend.mjs"
+  },
+  "dependencies": {
+    "cheerio": "^1.0.0",
+    "express": "^4.19.2",
+    "jsonwebtoken": "^9.0.2",
+    "node-fetch": "^3.3.2"
+  }
+}

@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">OnStream TV</string>
+    <string name="tab_home">Home</string>
+    <string name="tab_search">Search</string>
+    <string name="tab_movies">Movies</string>
+    <string name="tab_tv_series">TV Series</string>
+    <string name="tab_genres">Genres</string>
+    <string name="tab_my_list">My List</string>
+    <string name="tab_settings">Settings</string>
+
+    <string name="btn_watch_now">Watch Now</string>
+    <string name="btn_resume">Resume</string>
+    <string name="btn_add_list">+ My List</string>
+    <string name="btn_in_list">In My List</string>
+    <string name="btn_play">Play</string>
+    <string name="btn_pause">Pause</string>
+
+    <string name="rail_continue_watching">Continue Watching</string>
+    <string name="continue_watching_remove">Remove from Continue Watching</string>
+    <string name="continue_watching_remove_short">Remove</string>
+    <string name="continue_watching_clear_all">Clear All</string>
+    <string name="rail_trending">Trending Now</string>
+    <string name="rail_blockbuster">Popular Movies</string>
+    <string name="rail_popular_series">Popular TV Series</string>
+    <string name="rail_top_rated">Top Rated</string>
+    <string name="rail_action">Action &amp; Adventure</string>
+    <string name="rail_scifi">Sci-Fi &amp; Fantasy</string>
+
+    <string name="search_placeholder">Search Cinemeta movies, TV series, cast, genres...</string>
+    <string name="search_empty">No titles found. Enter a title or pick a genre to search Cinemeta.</string>
+    <string name="my_list_empty">Your watchlist is empty. Add titles using the "+ My List" button!</string>
+
+    <string name="settings_title">Settings</string>
+    <string name="settings_subtitle">Cinemeta posters &amp; catalogs paired with VixSrc streaming (English audio by default).</string>
+
+    <string name="player_sources_tab">Sources</string>
+    <string name="player_quality_tab">Quality</string>
+    <string name="player_subtitles_tab">Subtitles</string>
+    <string name="player_subtitles_title">OpenSubtitles</string>
+    <string name="player_subtitles_off">Off</string>
+    <string name="player_subtitles_off_desc">Hide subtitles during playback</string>
+    <string name="player_subtitles_loading">Searching OpenSubtitles…</string>
+    <string name="player_subtitles_empty">No subtitles found for this language. Try switching to All or another language.</string>
+    <string name="player_subtitles_missing_key">OpenSubtitles API key not set. Add OPENSUBTITLES_API_KEY in the AI Studio Secrets panel and rebuild.</string>
+    <string name="player_quality_auto">Auto</string>
+    <string name="player_quality_auto_title">Auto (Adaptive)</string>
+    <string name="player_quality_auto_desc">Adjusts automatically to your connection</string>
+    <string name="player_quality_empty">No separate resolution tracks reported for this stream yet.</string>
+    <string name="player_sources_title">VixSrc Sources</string>
+    <string name="player_sources_loading">Resolving VixSrc stream…</string>
+    <string name="player_sources_empty">No playable VixSrc stream found for this title. Tap Refresh or open Settings to check language and server options.</string>
+    <string name="player_sources_active">ACTIVE</string>
+    <string name="player_sources_manage_settings">Stream Settings</string>
+
+    <string name="menu_navigation_title">Navigation Menu</string>
+    <string name="menu_close">Close</string>
+
+    <string name="exit_screen_title">Exit %1$s?</string>
+    <string name="exit_screen_subtitle">Choose Exit to close silently or press Back again.</string>
+    <string name="exit_screen_stay">Stay</string>
+    <string name="exit_screen_confirm">Exit</string>
+    <string name="exit_screen_closing">Exiting…</string>
+</resources>
