@@ -11,13 +11,16 @@ data class OpenSubtitleItem(
     val isHearingImpaired: Boolean = false,
     val isAiTranslated: Boolean = false,
     val isMachineTranslated: Boolean = false,
-    val fps: Double = 0.0
+    val fps: Double = 0.0,
+    val downloadUrl: String = "",
+    val encoding: String = "",
+    val badgeOverride: String = ""
 ) {
     val displayTitle: String
         get() = releaseName.ifBlank { fileName }.ifBlank { "Subtitle ($language)" }
 
     val languageBadge: String
-        get() = language.uppercase().ifBlank { "SUB" }
+        get() = badgeOverride.ifBlank { language.uppercase().ifBlank { "SUB" } }
 }
 
 data class ActiveExternalSubtitle(

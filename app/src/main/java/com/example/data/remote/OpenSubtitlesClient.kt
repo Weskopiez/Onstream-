@@ -2,7 +2,6 @@ package com.example.data.remote
 
 import android.content.Context
 import androidx.media3.common.MimeTypes
-import com.example.BuildConfig
 import com.example.data.model.ActiveExternalSubtitle
 import com.example.data.model.MediaItem
 import com.example.data.model.MediaType
@@ -12,26 +11,29 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
-import java.util.TreeMap
+import java.net.URLEncoder
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.zip.GZIPInputStream
 
 /**
- * OpenSubtitles REST API v1 client implementing the official Stoplight specification:
- * https://opensubtitles.stoplight.io/docs/opensubtitles-api/e3750fd63a100-getting-started
+ * Stremio OpenSubtitles v3 addon client:
+ * https://opensubtitles-v3.strem.io/manifest.json
  *
- * - Base URL: https://api.opensubtitles.com/api/v1 (switches to login `base_url` when authenticated)
- * - Mandatory headers: `Api-Key`, `User-Agent: OnStreamTV v1.0`, `Accept: application/json`
- * - Optional JWT authentication via `POST /login` (`Authorization: Bearer <token>`)
- * - Alphabetically sorted lowercase query parameters on `GET /subtitles` to prevent 301 redirects
- * - `POST /download` with `file_id` (and automatic plain-SRT retry if `sub_format` is rejected)
- * - Local caching for search results (15 min) and downloaded subtitle files in `cacheDir/subtitles`
+ * Public addon endpoint requiring no API key or user login:
+ * - Movies: GET /subtitles/movie/{imdbId}.json
+ * - Series: GET /subtitles/series/{imdbId}:{season}:{episode}.json
+ * - Downloads subtitle files directly from the returned `url` (handling `.gz` decompression
+ *   and character encodings) and caches them in `cacheDir/subtitles`.
  */
 class OpenSubtitlesClient(private val context: Context) {
 
@@ -45,16 +47,21 @@ class OpenSubtitlesClient(private val context: Context) {
         val items: List<OpenSubtitleItem>
     )
 
-    private data class AuthSession(
-        val token: String,
-        val apiBaseUrl: String,
-        val allowedDownloads: Int? = null
-    )
-
-    private val authMutex = Mutex()
+    private val manifestMutex = Mutex()
 
     @Volatile
-    private var authSession: AuthSession? = null
+    private var manifestVerifiedAtMs: Long = 0L
+
+    @Volatile
+    private var resolvedBaseUrl: String = DEFAULT_BASE_URL
+
+    private val manifestProbeClient by lazy {
+        NetworkClient.probeOkHttpClient.newBuilder()
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .writeTimeout(3, TimeUnit.SECONDS)
+            .build()
+    }
 
     private val searchCache = ConcurrentHashMap<String, CachedSearch>()
     private val subtitleCacheDir: File by lazy {
@@ -64,92 +71,172 @@ class OpenSubtitlesClient(private val context: Context) {
     }
 
     companion object {
-        private const val DEFAULT_BASE_URL = "https://api.opensubtitles.com/api/v1"
-        private const val DEFAULT_API_KEY_PLACEHOLDER = "OPENSUBTITLES_API_KEY_DEFAULT_VALUE"
-        private const val DEFAULT_USERNAME_PLACEHOLDER = "OPENSUBTITLES_USERNAME_DEFAULT_VALUE"
-        private const val DEFAULT_PASSWORD_PLACEHOLDER = "OPENSUBTITLES_PASSWORD_DEFAULT_VALUE"
-        private const val USER_AGENT = "OnStreamTV v1.0"
+        const val MANIFEST_URL = "https://opensubtitles-v3.strem.io/manifest.json"
+        const val DEFAULT_BASE_URL = "https://opensubtitles-v3.strem.io"
+        private const val USER_AGENT = "OnStreamTV/1.0 (Android; OpenSubtitlesV3)"
         private const val SEARCH_CACHE_TTL_MS = 15 * 60_000L
-        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private const val MANIFEST_TTL_MS = 30 * 60_000L
+        private const val MAX_RESULTS = 60
 
-        fun apiKey(): String {
-            val raw = BuildConfig.OPENSUBTITLES_API_KEY.trim()
-            return if (raw.isEmpty() || raw == DEFAULT_API_KEY_PLACEHOLDER) "" else raw
-        }
+        /** Public Stremio OpenSubtitles v3 addon requires no API key or account. */
+        fun isConfigured(): Boolean = true
 
-        private fun username(): String {
-            val raw = BuildConfig.OPENSUBTITLES_USERNAME.trim()
-            return if (raw.isEmpty() || raw == DEFAULT_USERNAME_PLACEHOLDER) "" else raw
-        }
+        private val ISO3_TO_ISO1 = mapOf(
+            "eng" to "en",
+            "spa" to "es",
+            "fre" to "fr",
+            "fra" to "fr",
+            "ita" to "it",
+            "ger" to "de",
+            "deu" to "de",
+            "por" to "pt",
+            "pob" to "pt",
+            "nld" to "nl",
+            "dut" to "nl",
+            "rus" to "ru",
+            "jpn" to "ja",
+            "kor" to "ko",
+            "zho" to "zh",
+            "chi" to "zh",
+            "zht" to "zh",
+            "zhs" to "zh",
+            "ara" to "ar",
+            "pol" to "pl",
+            "tur" to "tr",
+            "swe" to "sv",
+            "nor" to "no",
+            "nob" to "no",
+            "dan" to "da",
+            "fin" to "fi",
+            "ell" to "el",
+            "gre" to "el",
+            "heb" to "he",
+            "ces" to "cs",
+            "cze" to "cs",
+            "ron" to "ro",
+            "rum" to "ro",
+            "hun" to "hu",
+            "ukr" to "uk",
+            "hin" to "hi",
+            "ind" to "id",
+            "vie" to "vi",
+            "tha" to "th",
+            "bul" to "bg",
+            "hrv" to "hr",
+            "slk" to "sk",
+            "slo" to "sk",
+            "slv" to "sl",
+            "srp" to "sr",
+            "cat" to "ca",
+            "fas" to "fa",
+            "per" to "fa",
+            "msa" to "ms",
+            "may" to "ms",
+            "tgl" to "tl",
+            "bos" to "bs",
+            "est" to "et",
+            "lav" to "lv",
+            "lit" to "lt",
+            "isl" to "is",
+            "ice" to "is",
+            "alb" to "sq",
+            "sqi" to "sq",
+            "mkd" to "mk",
+            "mac" to "mk"
+        )
 
-        private fun password(): String {
-            val raw = BuildConfig.OPENSUBTITLES_PASSWORD.trim()
-            return if (raw.isEmpty() || raw == DEFAULT_PASSWORD_PLACEHOLDER) "" else raw
-        }
-
-        fun hasCredentials(): Boolean = username().isNotEmpty() && password().isNotEmpty()
-
-        fun isConfigured(): Boolean = apiKey().isNotEmpty()
+        private val LANG_DISPLAY_NAMES = mapOf(
+            "en" to "English",
+            "es" to "Spanish",
+            "fr" to "French",
+            "it" to "Italian",
+            "de" to "German",
+            "pt" to "Portuguese",
+            "nl" to "Dutch",
+            "ru" to "Russian",
+            "ja" to "Japanese",
+            "ko" to "Korean",
+            "zh" to "Chinese",
+            "ar" to "Arabic",
+            "pl" to "Polish",
+            "tr" to "Turkish",
+            "sv" to "Swedish",
+            "no" to "Norwegian",
+            "da" to "Danish",
+            "fi" to "Finnish",
+            "el" to "Greek",
+            "he" to "Hebrew",
+            "cs" to "Czech",
+            "ro" to "Romanian",
+            "hu" to "Hungarian",
+            "uk" to "Ukrainian",
+            "hi" to "Hindi",
+            "id" to "Indonesian",
+            "vi" to "Vietnamese",
+            "th" to "Thai",
+            "bg" to "Bulgarian",
+            "hr" to "Croatian",
+            "sk" to "Slovak",
+            "sl" to "Slovenian",
+            "sr" to "Serbian",
+            "ca" to "Catalan",
+            "fa" to "Persian",
+            "ms" to "Malay",
+            "tl" to "Tagalog",
+            "bs" to "Bosnian",
+            "et" to "Estonian",
+            "lv" to "Latvian",
+            "lt" to "Lithuanian",
+            "is" to "Icelandic",
+            "sq" to "Albanian",
+            "mk" to "Macedonian"
+        )
     }
 
-    private suspend fun ensureAuthSession(apiKey: String, forceRefresh: Boolean = false): AuthSession? {
-        if (!hasCredentials()) return null
-        val current = authSession
-        if (!forceRefresh && current != null) return current
-
-        return authMutex.withLock {
-            val rechecked = authSession
-            if (!forceRefresh && rechecked != null) return@withLock rechecked
-
-            val loginBody = JSONObject().apply {
-                put("username", username())
-                put("password", password())
-            }.toString()
-
-            val request = Request.Builder()
-                .url("$DEFAULT_BASE_URL/login")
-                .post(loginBody.toRequestBody(JSON_MEDIA_TYPE))
-                .header("Api-Key", apiKey)
-                .header("User-Agent", USER_AGENT)
-                .header("Accept", "application/json")
-                .header("Content-Type", "application/json")
-                .build()
-
-            NetworkClient.probeOkHttpClient.newCall(request).execute().use { resp ->
-                val body = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    throw mapHttpError(resp.code, body, isLogin = true)
-                }
-                val obj = JSONObject(body)
-                val token = obj.optString("token", "").trim()
-                if (token.isEmpty()) {
-                    throw IOException("OpenSubtitles /login did not return a JWT token.")
-                }
-                val rawBase = obj.optString("base_url", "").trim()
-                val normalizedBase = normalizeApiBaseUrl(rawBase)
-                val allowed = obj.optJSONObject("user")?.let { user ->
-                    if (user.has("allowed_downloads") && !user.isNull("allowed_downloads")) {
-                        user.optInt("allowed_downloads")
-                    } else null
-                }
-                AuthSession(
-                    token = token,
-                    apiBaseUrl = normalizedBase,
-                    allowedDownloads = allowed
-                ).also { authSession = it }
+    private suspend fun ensureBaseUrl(): String {
+        val now = System.currentTimeMillis()
+        if (now - manifestVerifiedAtMs in 0L until MANIFEST_TTL_MS) {
+            return resolvedBaseUrl
+        }
+        return manifestMutex.withLock {
+            val recheck = System.currentTimeMillis()
+            if (recheck - manifestVerifiedAtMs in 0L until MANIFEST_TTL_MS) {
+                return@withLock resolvedBaseUrl
             }
-        }
-    }
+            val manifestOk = runCatching {
+                val req = Request.Builder()
+                    .url(MANIFEST_URL)
+                    .get()
+                    .header("Accept", "application/json")
+                    .header("User-Agent", USER_AGENT)
+                    .build()
+                manifestProbeClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use false
+                    val body = resp.body?.string().orEmpty()
+                    if (body.isBlank()) return@use false
+                    val obj = JSONObject(body)
+                    val resources = obj.optJSONArray("resources") ?: JSONArray()
+                    var supportsSubtitles = false
+                    for (i in 0 until resources.length()) {
+                        val entry = resources.opt(i)
+                        val name = when (entry) {
+                            is String -> entry
+                            is JSONObject -> entry.optString("name", "")
+                            else -> ""
+                        }
+                        if (name.equals("subtitles", ignoreCase = true)) {
+                            supportsSubtitles = true
+                            break
+                        }
+                    }
+                    supportsSubtitles
+                }
+            }.getOrDefault(false)
 
-    private fun normalizeApiBaseUrl(rawBase: String): String {
-        if (rawBase.isBlank()) return DEFAULT_BASE_URL
-        val cleaned = rawBase
-            .removePrefix("https://")
-            .removePrefix("http://")
-            .trim('/')
-            .removeSuffix("/api/v1")
-            .trim('/')
-        return if (cleaned.isNotBlank()) "https://$cleaned/api/v1" else DEFAULT_BASE_URL
+            resolvedBaseUrl = DEFAULT_BASE_URL
+            manifestVerifiedAtMs = System.currentTimeMillis()
+            if (manifestOk) resolvedBaseUrl else DEFAULT_BASE_URL
+        }
     }
 
     suspend fun searchSubtitles(
@@ -158,168 +245,78 @@ class OpenSubtitlesClient(private val context: Context) {
         languageFilter: String,
         forceRefresh: Boolean = false
     ): Result<List<OpenSubtitleItem>> = withContext(Dispatchers.IO) {
-        val key = apiKey()
-        if (key.isEmpty()) {
+        val normLang = normalizeLangCode(languageFilter.trim().lowercase().ifBlank { "all" })
+        val imdbId = resolveImdbId(media)
+        if (imdbId.isBlank()) {
             return@withContext Result.failure(
-                IOException("OpenSubtitles API key not set. Add OPENSUBTITLES_API_KEY in the AI Studio Secrets panel and rebuild.")
+                IOException("No IMDb ID available for this title to load OpenSubtitles v3 subtitles.")
             )
         }
 
-        val normLang = languageFilter.trim().lowercase().ifBlank { "all" }
         val (seasonNum, episodeNum) = parseSeasonEpisode(episodeId)
-        val cacheKey = "${media.id}|${seasonNum ?: 0}|${episodeNum ?: 0}|$normLang"
-        if (!forceRefresh) {
-            val cached = searchCache[cacheKey]
+        val isSeries = media.type == MediaType.TV_SERIES
+        val resourceId = if (isSeries) {
+            val s = seasonNum?.takeIf { it > 0 } ?: 1
+            val e = episodeNum?.takeIf { it > 0 } ?: 1
+            "$imdbId:$s:$e"
+        } else {
+            imdbId
+        }
+
+        // Cache the full unfiltered response per media/episode so switching language chips is instant.
+        val rawCacheKey = "all|$resourceId"
+        val allItems = if (!forceRefresh) {
+            val cached = searchCache[rawCacheKey]
             if (cached != null && System.currentTimeMillis() - cached.timestampMs < SEARCH_CACHE_TTL_MS) {
-                return@withContext Result.success(cached.items)
+                cached.items
+            } else {
+                null
             }
+        } else {
+            null
         }
 
         runCatching {
-            val session = runCatching { ensureAuthSession(key) }.getOrNull()
-            val cleanTmdb = media.tmdbId.trim().takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
-            val cleanImdb = media.imdbId?.trim()?.removePrefix("tt")?.takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
-            val cleanTitle = media.title.trim().takeIf { it.isNotEmpty() && it != "Loading…" }
+            val fetched = allItems ?: run {
+                val baseUrl = ensureBaseUrl()
+                val stremioType = if (isSeries) "series" else "movie"
+                val encodedId = encodePathSegment(resourceId)
+                val endpoint = "$baseUrl/subtitles/$stremioType/$encodedId.json"
+                val req = Request.Builder()
+                    .url(endpoint)
+                    .get()
+                    .header("Accept", "application/json")
+                    .header("User-Agent", USER_AGENT)
+                    .build()
 
-            // 1. Primary lookup by TMDB ID
-            var items = if (cleanTmdb != null) {
-                executeSearch(
-                    apiKey = key,
-                    session = session,
-                    mediaType = media.type,
-                    tmdbId = cleanTmdb,
-                    imdbId = null,
-                    query = null,
-                    seasonNumber = seasonNum,
-                    episodeNumber = episodeNum,
-                    languageFilter = normLang
-                )
-            } else emptyList()
-
-            // 2. Fallback lookup by IMDb ID
-            if (items.isEmpty() && cleanImdb != null) {
-                items = executeSearch(
-                    apiKey = key,
-                    session = session,
-                    mediaType = media.type,
-                    tmdbId = null,
-                    imdbId = cleanImdb,
-                    query = null,
-                    seasonNumber = seasonNum,
-                    episodeNumber = episodeNum,
-                    languageFilter = normLang
-                )
+                val body = NetworkClient.probeOkHttpClient.newCall(req).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        throw IOException("OpenSubtitles v3 returned HTTP ${response.code}.")
+                    }
+                    response.body?.string().orEmpty()
+                }
+                parseAddonSubtitles(body).also { parsed ->
+                    searchCache[rawCacheKey] = CachedSearch(System.currentTimeMillis(), parsed)
+                }
             }
 
-            // 3. Fallback lookup by title query if ID lookups yielded nothing
-            if (items.isEmpty() && cleanTitle != null) {
-                items = executeSearch(
-                    apiKey = key,
-                    session = session,
-                    mediaType = media.type,
-                    tmdbId = null,
-                    imdbId = null,
-                    query = cleanTitle,
-                    seasonNumber = seasonNum,
-                    episodeNumber = episodeNum,
-                    languageFilter = normLang
-                )
+            if (normLang == "all") {
+                fetched.take(MAX_RESULTS)
+            } else {
+                fetched.filter { item ->
+                    item.language.equals(normLang, ignoreCase = true)
+                }.take(MAX_RESULTS)
             }
-
-            val deduped = items
-                .distinctBy { it.fileId }
-                .sortedWith(
-                    compareByDescending<OpenSubtitleItem> { !it.isAiTranslated && !it.isMachineTranslated }
-                        .thenByDescending { it.downloadCount }
-                        .thenByDescending { it.ratings }
-                )
-                .take(40)
-
-            searchCache[cacheKey] = CachedSearch(System.currentTimeMillis(), deduped)
-            deduped
-        }
-    }
-
-    private fun executeSearch(
-        apiKey: String,
-        session: AuthSession?,
-        mediaType: MediaType,
-        tmdbId: String?,
-        imdbId: String?,
-        query: String?,
-        seasonNumber: Int?,
-        episodeNumber: Int?,
-        languageFilter: String
-    ): List<OpenSubtitleItem> {
-        // Per OpenSubtitles API docs: sort query params alphabetically & use lowercase values to avoid 301s.
-        val params = TreeMap<String, String>()
-        params["order_by"] = "download_count"
-        params["order_direction"] = "desc"
-
-        if (mediaType == MediaType.TV_SERIES) {
-            params["type"] = "episode"
-            when {
-                tmdbId != null -> params["parent_tmdb_id"] = tmdbId
-                imdbId != null -> params["parent_imdb_id"] = imdbId
-                query != null -> params["query"] = query.lowercase()
-            }
-            if (seasonNumber != null && seasonNumber > 0) {
-                params["season_number"] = seasonNumber.toString()
-            }
-            if (episodeNumber != null && episodeNumber > 0) {
-                params["episode_number"] = episodeNumber.toString()
-            }
-        } else {
-            params["type"] = "movie"
-            when {
-                tmdbId != null -> params["tmdb_id"] = tmdbId
-                imdbId != null -> params["imdb_id"] = imdbId
-                query != null -> params["query"] = query.lowercase()
-            }
-        }
-
-        if (languageFilter != "all") {
-            params["languages"] = when (languageFilter) {
-                "pt" -> "pt-pt,pt-br"
-                "zh" -> "zh-cn,zh-tw"
-                else -> languageFilter
-            }
-        }
-
-        val apiBase = session?.apiBaseUrl ?: DEFAULT_BASE_URL
-        val urlBuilder = "$apiBase/subtitles".toHttpUrl().newBuilder()
-        params.forEach { (k, v) -> urlBuilder.addQueryParameter(k, v) }
-
-        val requestBuilder = Request.Builder()
-            .url(urlBuilder.build())
-            .get()
-            .header("Api-Key", apiKey)
-            .header("User-Agent", USER_AGENT)
-            .header("Accept", "application/json")
-        if (session != null) {
-            requestBuilder.header("Authorization", "Bearer ${session.token}")
-        }
-
-        NetworkClient.probeOkHttpClient.newCall(requestBuilder.build()).execute().use { response ->
-            val body = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                throw mapHttpError(response.code, body)
-            }
-            return parseSearchResponse(body)
         }
     }
 
     suspend fun downloadSubtitle(item: OpenSubtitleItem): Result<DownloadResult> = withContext(Dispatchers.IO) {
-        val key = apiKey()
-        if (key.isEmpty()) {
-            return@withContext Result.failure(
-                IOException("OpenSubtitles API key not set. Add OPENSUBTITLES_API_KEY in the AI Studio Secrets panel and rebuild.")
-            )
+        if (item.downloadUrl.isBlank()) {
+            return@withContext Result.failure(IOException("Subtitle download URL is missing."))
         }
 
         runCatching {
-            // Reuse cached local file to preserve daily OpenSubtitles download quota
-            val cachedVtt = File(subtitleCacheDir, "os_${item.fileId}.vtt")
+            val cachedVtt = File(subtitleCacheDir, "osv3_${item.fileId}.vtt")
             if (cachedVtt.exists() && cachedVtt.length() > 32L) {
                 return@runCatching DownloadResult(
                     activeSubtitle = ActiveExternalSubtitle(
@@ -330,7 +327,7 @@ class OpenSubtitlesClient(private val context: Context) {
                     remainingDownloads = null
                 )
             }
-            val cachedSrt = File(subtitleCacheDir, "os_${item.fileId}.srt")
+            val cachedSrt = File(subtitleCacheDir, "osv3_${item.fileId}.srt")
             if (cachedSrt.exists() && cachedSrt.length() > 32L) {
                 return@runCatching DownloadResult(
                     activeSubtitle = ActiveExternalSubtitle(
@@ -342,31 +339,8 @@ class OpenSubtitlesClient(private val context: Context) {
                 )
             }
 
-            // Authenticate via POST /login if account credentials are provided in AI Studio Secrets
-            var session = ensureAuthSession(key)
-
-            val (downloadUrl, remaining, serverFileName) = try {
-                requestDownloadLink(key, session, item, includeWebVttFormat = true)
-            } catch (err: OpenSubtitlesHttpException) {
-                when {
-                    // Refresh expired JWT token once on 401
-                    err.code == 401 && hasCredentials() -> {
-                        authSession = null
-                        session = ensureAuthSession(key, forceRefresh = true)
-                        requestDownloadLink(key, session, item, includeWebVttFormat = true)
-                    }
-                    // Retry without sub_format=webvtt if the server rejects format conversion
-                    (err.code == 400 || err.code == 406) &&
-                        err.message.orEmpty().contains("format", ignoreCase = true) -> {
-                        requestDownloadLink(key, session, item, includeWebVttFormat = false)
-                    }
-                    else -> throw err
-                }
-            }
-
-            // Fetch actual subtitle file contents from returned temporary link
             val fileRequest = Request.Builder()
-                .url(downloadUrl)
+                .url(item.downloadUrl)
                 .get()
                 .header("User-Agent", USER_AGENT)
                 .build()
@@ -375,16 +349,26 @@ class OpenSubtitlesClient(private val context: Context) {
                 if (!resp.isSuccessful) {
                     throw IOException("Failed to download subtitle file (HTTP ${resp.code}).")
                 }
-                val bytes = resp.body?.bytes() ?: throw IOException("Downloaded subtitle file is empty.")
-                if (bytes.isEmpty()) throw IOException("Downloaded subtitle file is empty.")
-                String(bytes, Charsets.UTF_8).removePrefix("\uFEFF")
+                val rawBytes = resp.body?.bytes() ?: throw IOException("Downloaded subtitle file is empty.")
+                if (rawBytes.isEmpty()) throw IOException("Downloaded subtitle file is empty.")
+
+                val bytes = if (isGzipPayload(rawBytes, item.downloadUrl)) {
+                    decompressGzip(rawBytes)
+                } else {
+                    rawBytes
+                }
+                decodeSubtitleBytes(bytes, item.encoding)
+            }
+
+            if (subtitleText.isBlank()) {
+                throw IOException("Downloaded subtitle file is empty.")
             }
 
             val isVtt = subtitleText.trimStart().startsWith("WEBVTT", ignoreCase = true) ||
-                serverFileName.endsWith(".vtt", ignoreCase = true)
+                item.downloadUrl.substringBefore('?').endsWith(".vtt", ignoreCase = true)
             val targetExt = if (isVtt) "vtt" else "srt"
             val mimeType = if (isVtt) MimeTypes.TEXT_VTT else MimeTypes.APPLICATION_SUBRIP
-            val outFile = File(subtitleCacheDir, "os_${item.fileId}.$targetExt")
+            val outFile = File(subtitleCacheDir, "osv3_${item.fileId}.$targetExt")
             outFile.writeText(subtitleText, Charsets.UTF_8)
 
             DownloadResult(
@@ -393,126 +377,155 @@ class OpenSubtitlesClient(private val context: Context) {
                     localFilePath = outFile.absolutePath,
                     mimeType = mimeType
                 ),
-                remainingDownloads = remaining ?: session?.allowedDownloads
+                remainingDownloads = null
             )
         }
     }
 
-    private fun requestDownloadLink(
-        apiKey: String,
-        session: AuthSession?,
-        item: OpenSubtitleItem,
-        includeWebVttFormat: Boolean
-    ): Triple<String, Int?, String> {
-        val payloadJson = JSONObject().apply {
-            put("file_id", item.fileId)
-            if (includeWebVttFormat) {
-                put("sub_format", "webvtt")
-            }
-        }.toString()
-
-        val apiBase = session?.apiBaseUrl ?: DEFAULT_BASE_URL
-        val reqBuilder = Request.Builder()
-            .url("$apiBase/download")
-            .post(payloadJson.toRequestBody(JSON_MEDIA_TYPE))
-            .header("Api-Key", apiKey)
-            .header("User-Agent", USER_AGENT)
-            .header("Accept", "application/json")
-            .header("Content-Type", "application/json")
-        if (session != null) {
-            reqBuilder.header("Authorization", "Bearer ${session.token}")
-        }
-
-        NetworkClient.probeOkHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
-            val body = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                throw mapHttpError(resp.code, body)
-            }
-            val obj = JSONObject(body)
-            val link = obj.optString("link", "").trim()
-            if (link.isBlank()) {
-                throw IOException("OpenSubtitles did not return a download link.")
-            }
-            val rem = if (obj.has("remaining") && !obj.isNull("remaining")) obj.optInt("remaining") else null
-            val fname = obj.optString("file_name", item.fileName)
-            return Triple(link, rem, fname)
-        }
-    }
-
-    private fun parseSearchResponse(body: String): List<OpenSubtitleItem> {
+    private fun parseAddonSubtitles(body: String): List<OpenSubtitleItem> {
         if (body.isBlank()) return emptyList()
         val root = runCatching { JSONObject(body) }.getOrNull() ?: return emptyList()
-        val data = root.optJSONArray("data") ?: return emptyList()
+        val array = root.optJSONArray("subtitles") ?: return emptyList()
+        val perLangIndex = HashMap<String, Int>()
+        val usedFileIds = HashSet<Int>()
         val out = mutableListOf<OpenSubtitleItem>()
 
-        for (i in 0 until data.length()) {
-            val entry = data.optJSONObject(i) ?: continue
-            val id = entry.optString("id", i.toString())
-            val attrs = entry.optJSONObject("attributes") ?: continue
-            val files = attrs.optJSONArray("files") ?: continue
-            if (files.length() == 0) continue
-            val firstFile = files.optJSONObject(0) ?: continue
-            val fileId = firstFile.optInt("file_id", 0)
-            if (fileId <= 0) continue
+        for (i in 0 until array.length()) {
+            val entry = array.optJSONObject(i) ?: continue
+            val rawUrl = entry.optString("url", "").trim()
+            if (!rawUrl.startsWith("http://", ignoreCase = true) &&
+                !rawUrl.startsWith("https://", ignoreCase = true)
+            ) {
+                continue
+            }
 
-            val fileName = firstFile.optString("file_name", "").trim()
-            val releaseName = attrs.optString("release", "").trim()
-            val language = attrs.optString("language", "en").trim().lowercase()
-            val downloadCount = attrs.optInt("download_count", 0)
-            val ratings = attrs.optDouble("ratings", 0.0).let { if (it.isNaN()) 0.0 else it }
-            val hearingImpaired = attrs.optBoolean("hearing_impaired", false)
-            val aiTranslated = attrs.optBoolean("ai_translated", false)
-            val machineTranslated = attrs.optBoolean("machine_translated", false)
-            val fps = attrs.optDouble("fps", 0.0).let { if (it.isNaN()) 0.0 else it }
+            val rawId = entry.optString("id", "").trim().ifBlank { "sub_$i" }
+            val rawLang = entry.optString("lang", "en").trim().lowercase()
+            val normLang = normalizeLangCode(rawLang)
+            val label = entry.optString("label", "").trim()
+            val encoding = entry.optString("SubEncoding", "")
+                .ifBlank { entry.optString("encoding", "") }
+                .trim()
+            val matchFlag = entry.optString("m", "").trim().lowercase()
+
+            val nextIndex = (perLangIndex[rawLang] ?: 0) + 1
+            perLangIndex[rawLang] = nextIndex
+
+            val langDisplay = when (rawLang) {
+                "pob" -> "Portuguese (BR)"
+                "zht" -> "Chinese (Traditional)"
+                "zhs" -> "Chinese (Simplified)"
+                else -> LANG_DISPLAY_NAMES[normLang] ?: rawLang.uppercase()
+            }
+            val badgeOverride = when (rawLang) {
+                "pob" -> "PT-BR"
+                "zht" -> "ZH-T"
+                "zhs" -> "ZH-S"
+                else -> ""
+            }
+
+            val isHearingImpaired = matchFlag == "hi" ||
+                label.contains("[HI]", ignoreCase = true) ||
+                label.contains("SDH", ignoreCase = true) ||
+                label.contains("hearing impaired", ignoreCase = true)
+
+            val displayTitle = label.ifBlank { "$langDisplay #$nextIndex" }
+            val subtitleMeta = buildList {
+                add("OpenSubtitles v3")
+                if (encoding.isNotBlank()) add(encoding.uppercase())
+            }.joinToString(" • ")
+
+            var fileId = derivePositiveIntId("$rawId|$rawUrl")
+            while (!usedFileIds.add(fileId)) {
+                fileId = ((fileId + 1) and 0x7FFFFFFF).coerceAtLeast(1)
+            }
 
             out.add(
                 OpenSubtitleItem(
-                    id = id,
+                    id = rawId,
                     fileId = fileId,
-                    fileName = fileName,
-                    releaseName = releaseName,
-                    language = language,
-                    downloadCount = downloadCount,
-                    ratings = ratings,
-                    isHearingImpaired = hearingImpaired,
-                    isAiTranslated = aiTranslated,
-                    isMachineTranslated = machineTranslated,
-                    fps = fps
+                    fileName = subtitleMeta,
+                    releaseName = displayTitle,
+                    language = normLang,
+                    isHearingImpaired = isHearingImpaired,
+                    downloadUrl = rawUrl,
+                    encoding = encoding,
+                    badgeOverride = badgeOverride
                 )
             )
         }
         return out
     }
 
+    private fun derivePositiveIntId(seed: String): Int {
+        val hash = seed.hashCode() and 0x7FFFFFFF
+        return if (hash == 0) 1 else hash
+    }
+
+    private fun normalizeLangCode(raw: String): String {
+        val clean = raw.trim().lowercase().substringBefore('-').substringBefore('_')
+        if (clean == "all") return "all"
+        return ISO3_TO_ISO1[clean] ?: if (clean.length == 2) clean else clean
+    }
+
+    private fun resolveImdbId(media: MediaItem): String {
+        val direct = media.imdbId?.trim().orEmpty()
+        if (direct.startsWith("tt", ignoreCase = true)) {
+            return direct.lowercase()
+        }
+        val fromId = media.id.substringAfter(":", media.id).trim()
+        return if (fromId.startsWith("tt", ignoreCase = true)) fromId.lowercase() else ""
+    }
+
     private fun parseSeasonEpisode(episodeId: String?): Pair<Int?, Int?> {
         if (episodeId.isNullOrBlank()) return null to null
         val parts = episodeId.split(":")
-        return if (parts.size >= 3) {
-            parts[1].toIntOrNull() to parts[2].toIntOrNull()
-        } else {
-            null to null
+        return when {
+            parts.size >= 3 -> parts[1].toIntOrNull() to parts[2].toIntOrNull()
+            parts.size == 2 -> parts[0].toIntOrNull() to parts[1].toIntOrNull()
+            else -> null to null
         }
     }
 
-    private class OpenSubtitlesHttpException(val code: Int, message: String) : IOException(message)
+    private fun encodePathSegment(value: String): String {
+        return URLEncoder.encode(value, StandardCharsets.UTF_8.name())
+            .replace("+", "%20")
+            .replace("%3A", ":")
+    }
 
-    private fun mapHttpError(code: Int, body: String, isLogin: Boolean = false): OpenSubtitlesHttpException {
-        val serverMessage = runCatching {
-            val obj = JSONObject(body)
-            obj.optString("message", "").ifBlank { obj.optString("error", "") }
-        }.getOrDefault("").trim()
-
-        val msg = when (code) {
-            401 -> when {
-                isLogin -> "OpenSubtitles login failed (HTTP 401). Check OPENSUBTITLES_USERNAME and OPENSUBTITLES_PASSWORD in AI Studio Secrets."
-                !hasCredentials() -> "OpenSubtitles requires login for downloads (HTTP 401). Add OPENSUBTITLES_USERNAME and OPENSUBTITLES_PASSWORD in AI Studio Secrets."
-                else -> "OpenSubtitles rejected authorization (HTTP 401). Check your secrets."
-            }
-            403 -> "OpenSubtitles rejected the API key or User-Agent (HTTP 403). Verify OPENSUBTITLES_API_KEY in AI Studio Secrets."
-            406 -> if (serverMessage.isNotBlank()) "OpenSubtitles: $serverMessage" else "OpenSubtitles download limit reached for today."
-            429 -> "OpenSubtitles rate limit hit (HTTP 429). Please wait a moment and retry."
-            else -> if (serverMessage.isNotBlank()) "OpenSubtitles ($code): $serverMessage" else "OpenSubtitles returned HTTP $code."
+    private fun isGzipPayload(bytes: ByteArray, url: String): Boolean {
+        if (bytes.size >= 2 && bytes[0] == 0x1F.toByte() && bytes[1] == 0x8B.toByte()) {
+            return true
         }
-        return OpenSubtitlesHttpException(code, msg)
+        return url.substringBefore('?').endsWith(".gz", ignoreCase = true) &&
+            bytes.size >= 2 && bytes[0] == 0x1F.toByte()
+    }
+
+    private fun decompressGzip(bytes: ByteArray): ByteArray {
+        return runCatching {
+            GZIPInputStream(ByteArrayInputStream(bytes)).use { it.readBytes() }
+        }.getOrDefault(bytes)
+    }
+
+    private fun decodeSubtitleBytes(bytes: ByteArray, encodingHint: String): String {
+        val utf8Strict = runCatching {
+            val decoder = Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+            decoder.decode(java.nio.ByteBuffer.wrap(bytes)).toString()
+        }.getOrNull()
+
+        val decoded = when {
+            utf8Strict != null -> utf8Strict
+            encodingHint.isNotBlank() -> runCatching {
+                String(bytes, Charset.forName(encodingHint))
+            }.getOrElse {
+                runCatching { String(bytes, Charset.forName("windows-1252")) }
+                    .getOrDefault(String(bytes, Charsets.UTF_8))
+            }
+            else -> runCatching { String(bytes, Charset.forName("windows-1252")) }
+                .getOrDefault(String(bytes, Charsets.UTF_8))
+        }
+        return decoded.removePrefix("\uFEFF")
     }
 }

@@ -37,12 +37,12 @@
     <string name="player_sources_tab">Sources</string>
     <string name="player_quality_tab">Quality</string>
     <string name="player_subtitles_tab">Subtitles</string>
-    <string name="player_subtitles_title">OpenSubtitles</string>
+    <string name="player_subtitles_title">OpenSubtitles v3</string>
     <string name="player_subtitles_off">Off</string>
     <string name="player_subtitles_off_desc">Hide subtitles during playback</string>
     <string name="player_subtitles_loading">Searching OpenSubtitles…</string>
     <string name="player_subtitles_empty">No subtitles found for this language. Try switching to All or another language.</string>
-    <string name="player_subtitles_missing_key">OpenSubtitles API key not set. Add OPENSUBTITLES_API_KEY in the AI Studio Secrets panel and rebuild.</string>
+    <string name="player_subtitles_missing_key">OpenSubtitles v3 addon is temporarily unavailable. Please retry.</string>
     <string name="player_quality_auto">Auto</string>
     <string name="player_quality_auto_title">Auto (Adaptive)</string>
     <string name="player_quality_auto_desc">Adjusts automatically to your connection</string>

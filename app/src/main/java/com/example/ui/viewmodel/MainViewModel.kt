@@ -314,13 +314,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             var earlyHeroSelected = false
             repository.syncTmdbCatalog { firstHero ->
-                if (_featuredHeroId.value == null) {
+                if (_featuredHeroId.value.isBlank()) {
                     earlyHeroSelected = true
                     _featuredHeroId.value = firstHero.id
                     enrichHero(firstHero)
                 }
             }
-            if (!earlyHeroSelected && _featuredHeroId.value == null) {
+            if (!earlyHeroSelected && _featuredHeroId.value.isBlank()) {
                 val firstHero = repository.catalogMedia.value.firstOrNull()
                 if (firstHero != null) {
                     _featuredHeroId.value = firstHero.id

@@ -135,17 +135,23 @@ object VixSrcExtractor {
             val created = CompletableDeferred<Result<Map<String, Any>>>()
             if (inFlightResolutions.putIfAbsent(cacheKey, created) == null) {
                 try {
-                    val result = runCatching {
+                    val result = try {
                         val initialBase = currentVixSrcBase()
-                        val firstAttempt = runCatching {
-                            resolveVixSrcForBase(
-                                vixBase = initialBase,
-                                apiPath = apiPath,
-                                directEmbedPath = directEmbedPath,
-                                lang = lang
+                        val firstAttempt = try {
+                            Result.success(
+                                resolveVixSrcForBase(
+                                    vixBase = initialBase,
+                                    apiPath = apiPath,
+                                    directEmbedPath = directEmbedPath,
+                                    lang = lang
+                                )
                             )
+                        } catch (ce: kotlinx.coroutines.CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            Result.failure(t)
                         }
-                        if (firstAttempt.isSuccess) {
+                        val resolved = if (firstAttempt.isSuccess) {
                             firstAttempt.getOrThrow()
                         } else {
                             // Sync upstream domains from git.gay/streamflix-reborn2/streamflix and retry if domain changed
@@ -159,9 +165,15 @@ object VixSrcExtractor {
                                     lang = lang
                                 )
                             } else {
-                                throw firstAttempt.exceptionOrNull()!!
+                                throw firstAttempt.exceptionOrNull()
+                                    ?: IllegalStateException("VixSrc resolution failed for $initialBase")
                             }
                         }
+                        Result.success(resolved)
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        Result.failure(t)
                     }
                     result.onSuccess { resolved ->
                         if ((resolved["verified"] as? Boolean) == true) {
@@ -171,6 +183,9 @@ object VixSrcExtractor {
                     created.complete(result)
                     return@withContext result.getOrThrow()
                 } finally {
+                    if (!created.isCompleted) {
+                        created.complete(Result.failure(kotlinx.coroutines.CancellationException("VixSrc resolution cancelled")))
+                    }
                     inFlightResolutions.remove(cacheKey, created)
                 }
             }
@@ -234,13 +249,14 @@ object VixSrcExtractor {
                 }
                 if (fastResult.isNotEmpty()) {
                     // Prefer FHD / highest max resolution when both succeed.
-                    return fastResult.maxByOrNull { res ->
+                    val bestFast = fastResult.maxByOrNull { res ->
                         @Suppress("UNCHECKED_CAST")
                         val qs = res["qualities"] as? List<Map<String, Any>> ?: emptyList()
                         val maxH = qs.maxOfOrNull { (it["height"] as? Number)?.toInt() ?: 0 } ?: 0
                         val fhdBonus = if ((res["canPlayFHD"] as? Boolean) == true) 1 else 0
                         maxH * 10 + fhdBonus
-                    }!!
+                    }
+                    if (bestFast != null) return bestFast
                 }
             }
         }

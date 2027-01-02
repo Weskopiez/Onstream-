@@ -95,6 +95,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -102,6 +103,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -118,6 +120,10 @@ import androidx.media3.common.TrackGroup
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
+import com.example.util.SubtitleCue
+import com.example.util.SubtitleCueParser
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.HttpDataSource
@@ -275,8 +281,11 @@ fun PlayerScreen(
     val latestStreams by rememberUpdatedState(streams)
     val latestLowSpecMode by rememberUpdatedState(lowSpecMode)
     val latestIsLoadingStreams by rememberUpdatedState(isLoadingStreams)
-    val latestActiveSubtitle by rememberUpdatedState(subtitleState.activeSubtitle)
-    var appliedSubtitlePath by remember(media.id, episodeTitle) { mutableStateOf<String?>(null) }
+    var externalSubtitleCues by remember(media.id, episodeTitle) {
+        mutableStateOf<List<SubtitleCue>>(emptyList())
+    }
+    var subtitlePositionMs by remember { mutableLongStateOf(0L) }
+    var activeSubtitleCueText by remember { mutableStateOf<String?>(null) }
 
     val trackSelector = remember(media.id, lowSpecMode) {
         DefaultTrackSelector(context).apply {
@@ -399,37 +408,28 @@ fun PlayerScreen(
         if (!resolvedMimeType.isNullOrBlank()) {
             mediaItemBuilder.setMimeType(resolvedMimeType)
         }
-        val extSub = latestActiveSubtitle
-        val subFile = extSub?.localFilePath?.let(::File)?.takeIf { it.exists() && it.length() > 0L }
-        if (extSub != null && subFile != null) {
-            val subConfig = ExoMediaItem.SubtitleConfiguration.Builder(Uri.fromFile(subFile))
-                .setMimeType(extSub.mimeType)
-                .setLanguage(extSub.item.language)
-                .setLabel(extSub.item.displayTitle)
-                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT or C.SELECTION_FLAG_FORCED)
-                .setId("opensubtitles_${extSub.item.fileId}")
-                .build()
-            mediaItemBuilder.setSubtitleConfigurations(listOf(subConfig))
-            appliedSubtitlePath = extSub.localFilePath
-            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
-                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                .setPreferredTextLanguage(extSub.item.language)
-                .build()
-        } else {
-            appliedSubtitlePath = null
-            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
-                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
-                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-                .build()
-        }
+        // Keep ExoPlayer's built-in text track disabled so external OpenSubtitles v3 cues render
+        // instantaneously via our live overlay without ever tearing down or reloading the stream.
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            .build()
         exoPlayer.setMediaSource(sourceFactory.createMediaSource(mediaItemBuilder.build()))
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
     }
 
     var currentPosition by remember { mutableLongStateOf(0L) }
+    var bufferedPosition by remember { mutableLongStateOf(0L) }
     var duration by remember { mutableLongStateOf(0L) }
     var lastManualSeekAtMs by remember { mutableLongStateOf(0L) }
+    var pendingSeekTargetMs by remember { mutableStateOf<Long?>(null) }
+    var pendingSeekCommitTick by remember { mutableIntStateOf(0) }
+    var seekPreviewDeltaMs by remember { mutableLongStateOf(0L) }
+    var seekPreviewLabel by remember { mutableStateOf<String?>(null) }
+    var isUserDraggingSlider by remember { mutableStateOf(false) }
+    var dragPreviewFraction by remember { mutableStateOf(0f) }
+    var playerContainerSize by remember { mutableStateOf(IntSize.Zero) }
     var showControls by remember { mutableStateOf(true) }
     var showSourcesTab by remember { mutableStateOf(false) }
     var drawerTab by remember { mutableStateOf(PlayerDrawerTab.SOURCES) }
@@ -570,18 +570,59 @@ fun PlayerScreen(
         interactionNonce += 1
     }
 
-    val seekBy: (Long, Boolean) -> Unit = { deltaMs, showSeekNotice ->
-        val basePos = currentPosition.coerceAtLeast(exoPlayer.currentPosition.coerceAtLeast(0L))
+    val commitPendingSeek: () -> Unit = {
+        val target = pendingSeekTargetMs
+        if (target != null) {
+            lastManualSeekAtMs = System.currentTimeMillis()
+            exoPlayer.seekTo(target)
+            currentPosition = target
+            subtitlePositionMs = target
+            activeSubtitleCueText = SubtitleCueParser.findActiveCueText(externalSubtitleCues, target)
+            pendingSeekTargetMs = null
+        }
+    }
+
+    val seekByWithOptions: (Long, Boolean, Boolean) -> Unit = { deltaMs, showSeekNotice, deferCommit ->
+        val now = System.currentTimeMillis()
+        val recentManualSeek = (now - lastManualSeekAtMs) < 1_500L
+        val basePos = pendingSeekTargetMs
+            ?: if (recentManualSeek) currentPosition
+            else exoPlayer.currentPosition.coerceAtLeast(0L)
         val maxPos = if (duration > 0L) duration else Long.MAX_VALUE
         val target = (basePos + deltaMs).coerceIn(0L, maxPos)
-        lastManualSeekAtMs = System.currentTimeMillis()
-        exoPlayer.seekTo(target)
+        val sameDirection = (seekPreviewDeltaMs == 0L) ||
+            (seekPreviewDeltaMs > 0L && deltaMs > 0L) ||
+            (seekPreviewDeltaMs < 0L && deltaMs < 0L)
+        val nextCumulativeDelta = if (recentManualSeek && sameDirection) {
+            seekPreviewDeltaMs + deltaMs
+        } else {
+            deltaMs
+        }
+        seekPreviewDeltaMs = nextCumulativeDelta
+        lastManualSeekAtMs = now
         currentPosition = target
+        subtitlePositionMs = target
+        activeSubtitleCueText = SubtitleCueParser.findActiveCueText(externalSubtitleCues, target)
+        if (deferCommit) {
+            pendingSeekTargetMs = target
+            pendingSeekCommitTick += 1
+        } else {
+            pendingSeekTargetMs = null
+            exoPlayer.seekTo(target)
+        }
         if (showSeekNotice) {
-            val direction = if (deltaMs >= 0L) "+10s" else "-10s"
-            statusNotice = "$direction • ${formatDuration(target)}"
+            val deltaText = formatSeekDelta(nextCumulativeDelta)
+            seekPreviewLabel = if (duration > 0L) {
+                "$deltaText  •  ${formatDuration(target)} / ${formatDuration(duration)}"
+            } else {
+                "$deltaText  •  ${formatDuration(target)}"
+            }
         }
         interactionNonce += 1
+    }
+
+    val seekBy: (Long, Boolean) -> Unit = { deltaMs, showSeekNotice ->
+        seekByWithOptions(deltaMs, showSeekNotice, false)
     }
 
     val openDrawer: (PlayerDrawerTab) -> Unit = { tab ->
@@ -818,32 +859,6 @@ fun PlayerScreen(
                         }
                     }
                 }
-                val wantedSub = latestActiveSubtitle
-                if (wantedSub != null) {
-                    val targetSubId = "opensubtitles_${wantedSub.item.fileId}"
-                    var foundGroup: TrackGroup? = null
-                    var foundIndex = -1
-                    for (group in tracks.groups) {
-                        if (group.type != C.TRACK_TYPE_TEXT || !group.isSupported) continue
-                        for (trackIdx in 0 until group.length) {
-                            if (!group.isTrackSupported(trackIdx)) continue
-                            val fmt = group.getTrackFormat(trackIdx)
-                            if (fmt.id == targetSubId) {
-                                foundGroup = group.mediaTrackGroup
-                                foundIndex = trackIdx
-                                break
-                            }
-                        }
-                        if (foundGroup != null) break
-                    }
-                    if (foundGroup != null && foundIndex >= 0) {
-                        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
-                            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
-                            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                            .setOverrideForType(TrackSelectionOverride(foundGroup, foundIndex))
-                            .build()
-                    }
-                }
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -973,49 +988,80 @@ fun PlayerScreen(
         }
     }
 
-    LaunchedEffect(exoPlayer, isPlaying, showControls, showSourcesTab) {
-        if (!showControls || showSourcesTab) return@LaunchedEffect
-        if (System.currentTimeMillis() - lastManualSeekAtMs > 400L) {
+    LaunchedEffect(pendingSeekCommitTick) {
+        if (pendingSeekCommitTick > 0 && pendingSeekTargetMs != null) {
+            delay(180L)
+            commitPendingSeek()
+        }
+    }
+
+    LaunchedEffect(seekPreviewLabel, lastManualSeekAtMs) {
+        if (seekPreviewLabel != null && !isUserDraggingSlider) {
+            delay(1100L)
+            seekPreviewLabel = null
+            seekPreviewDeltaMs = 0L
+        }
+    }
+
+    LaunchedEffect(exoPlayer, isPlaying, showControls, showSourcesTab, isUserDraggingSlider) {
+        if (!showControls || showSourcesTab || isUserDraggingSlider) return@LaunchedEffect
+        if (pendingSeekTargetMs == null && System.currentTimeMillis() - lastManualSeekAtMs > 400L) {
             currentPosition = exoPlayer.currentPosition.coerceAtLeast(0L)
         }
+        bufferedPosition = exoPlayer.bufferedPosition.coerceAtLeast(0L)
         val initialDuration = exoPlayer.duration
         if (initialDuration > 0L) duration = initialDuration
         while (isPlaying) {
-            delay(500L)
-            if (System.currentTimeMillis() - lastManualSeekAtMs > 400L) {
+            delay(400L)
+            if (pendingSeekTargetMs == null && System.currentTimeMillis() - lastManualSeekAtMs > 400L) {
                 currentPosition = exoPlayer.currentPosition.coerceAtLeast(0L)
             }
+            bufferedPosition = exoPlayer.bufferedPosition.coerceAtLeast(0L)
             val d = exoPlayer.duration
             if (d > 0L) duration = d
         }
     }
 
-    LaunchedEffect(subtitleState.activeSubtitle?.localFilePath, activeStreamUrl) {
+    // Parse & swap external subtitle tracks instantaneously in memory — zero stream reload or restart.
+    LaunchedEffect(subtitleState.activeSubtitle?.localFilePath) {
         val nextSub = subtitleState.activeSubtitle
-        val currentUrl = activeStreamUrl
-        if (currentUrl.isNullOrBlank()) return@LaunchedEffect
-        if (nextSub == null) {
-            appliedSubtitlePath = null
+        if (nextSub == null || nextSub.localFilePath.isBlank()) {
+            externalSubtitleCues = emptyList()
+            activeSubtitleCueText = null
             exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
                 .clearOverridesOfType(C.TRACK_TYPE_TEXT)
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
                 .build()
             return@LaunchedEffect
         }
-        if (nextSub.localFilePath != appliedSubtitlePath) {
-            val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
-            if (pos > 0L) {
-                pendingResumePositionMs = pos
-            }
-            if (selectedQualityId != "auto") {
-                val matchedQuality = qualityOptions.firstOrNull { it.id == selectedQualityId }
-                if (matchedQuality != null && matchedQuality.height > 0) {
-                    pendingQualityTargetHeight = matchedQuality.height
-                    pendingQualityTargetWidth = matchedQuality.width
-                }
-            }
-            appliedSubtitlePath = nextSub.localFilePath
-            reloadNonce += 1
+        val parsed = withContext(Dispatchers.IO) {
+            SubtitleCueParser.parseFile(nextSub.localFilePath)
+        }
+        externalSubtitleCues = parsed
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            .build()
+        val livePos = pendingSeekTargetMs ?: exoPlayer.currentPosition.coerceAtLeast(0L)
+        subtitlePositionMs = livePos
+        activeSubtitleCueText = SubtitleCueParser.findActiveCueText(parsed, livePos)
+    }
+
+    // Lightweight 120ms cue sync ticker active only when external subtitles are loaded.
+    LaunchedEffect(exoPlayer, externalSubtitleCues, isPlaying, isBuffering) {
+        if (externalSubtitleCues.isEmpty()) {
+            activeSubtitleCueText = null
+            return@LaunchedEffect
+        }
+        val syncNow = {
+            val pos = pendingSeekTargetMs ?: exoPlayer.currentPosition.coerceAtLeast(0L)
+            subtitlePositionMs = pos
+            activeSubtitleCueText = SubtitleCueParser.findActiveCueText(externalSubtitleCues, pos)
+        }
+        syncNow()
+        while (isPlaying) {
+            delay(120L)
+            syncNow()
         }
     }
 
@@ -1030,12 +1076,25 @@ fun PlayerScreen(
         modifier = modifier
             .fillMaxSize()
             .background(Color.Black)
+            .onSizeChanged { playerContainerSize = it }
             .onPreviewKeyEvent { keyEvent ->
+                val keyCode = keyEvent.nativeKeyEvent.keyCode
+                if (keyEvent.type == KeyEventType.KeyUp) {
+                    if (keyCode == KeyEvent.KEYCODE_MEDIA_REWIND ||
+                        keyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD ||
+                        keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
+                        keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
+                    ) {
+                        commitPendingSeek()
+                    }
+                    return@onPreviewKeyEvent false
+                }
                 if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                 if (showControls && !showSourcesTab) {
                     interactionNonce += 1
                 }
-                when (keyEvent.nativeKeyEvent.keyCode) {
+                val repeatCount = keyEvent.nativeKeyEvent.repeatCount
+                when (keyCode) {
                     KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
                         if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
                         showControls = true
@@ -1073,13 +1132,15 @@ fun PlayerScreen(
                         true
                     }
                     KeyEvent.KEYCODE_MEDIA_REWIND -> {
-                        seekBy(-10_000L, true)
+                        val step = acceleratedSeekStepMs(repeatCount)
+                        seekByWithOptions(-step, true, repeatCount > 0)
                         showControls = true
                         interactionNonce += 1
                         true
                     }
                     KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                        seekBy(10_000L, true)
+                        val step = acceleratedSeekStepMs(repeatCount)
+                        seekByWithOptions(step, true, repeatCount > 0)
                         showControls = true
                         interactionNonce += 1
                         true
@@ -1099,7 +1160,8 @@ fun PlayerScreen(
                     }
                     KeyEvent.KEYCODE_DPAD_LEFT -> {
                         if (!showControls && !showSourcesTab) {
-                            seekBy(-10_000L, true)
+                            val step = acceleratedSeekStepMs(repeatCount)
+                            seekByWithOptions(-step, true, repeatCount > 0)
                             showControls = true
                             interactionNonce += 1
                             true
@@ -1109,7 +1171,8 @@ fun PlayerScreen(
                     }
                     KeyEvent.KEYCODE_DPAD_RIGHT -> {
                         if (!showControls && !showSourcesTab) {
-                            seekBy(10_000L, true)
+                            val step = acceleratedSeekStepMs(repeatCount)
+                            seekByWithOptions(step, true, repeatCount > 0)
                             showControls = true
                             interactionNonce += 1
                             true
@@ -1129,6 +1192,27 @@ fun PlayerScreen(
                             showControls = true
                         } else {
                             showControls = !showControls
+                        }
+                        interactionNonce += 1
+                    },
+                    onDoubleTap = { offset ->
+                        if (showSourcesTab) return@detectTapGestures
+                        val width = playerContainerSize.width.toFloat()
+                        if (width <= 0f) return@detectTapGestures
+                        val xFraction = offset.x / width
+                        when {
+                            xFraction < 0.35f -> {
+                                seekBy(-10_000L, true)
+                                showControls = true
+                            }
+                            xFraction > 0.65f -> {
+                                seekBy(10_000L, true)
+                                showControls = true
+                            }
+                            else -> {
+                                if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                                showControls = true
+                            }
                         }
                         interactionNonce += 1
                     }
@@ -1175,6 +1259,43 @@ fun PlayerScreen(
                     .focusRequester(hiddenControlsFocusRequester)
                     .focusable()
             )
+        }
+
+        // Instant zero-reload external subtitle overlay synced directly to ExoPlayer position
+        val cueToShow = activeSubtitleCueText
+        if (!cueToShow.isNullOrBlank()) {
+            val layout = LocalAdaptiveLayout.current
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .windowInsetsPadding(WindowInsets.navigationBars)
+                    .padding(
+                        start = if (layout.isCompactWidth) 20.dp else 64.dp,
+                        end = if (layout.isCompactWidth) 20.dp else 64.dp,
+                        bottom = when {
+                            showControls && !showSourcesTab -> if (layout.isShortHeight) 118.dp else 138.dp
+                            else -> if (layout.isCompactWidth) 28.dp else 44.dp
+                        }
+                    )
+            ) {
+                Text(
+                    text = cueToShow,
+                    color = Color.White,
+                    fontSize = if (layout.isCompactWidth) 16.sp else 22.sp,
+                    lineHeight = if (layout.isCompactWidth) 22.sp else 29.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .background(
+                            color = Color.Black.copy(alpha = 0.68f),
+                            shape = RoundedCornerShape(8.dp)
+                        )
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .testTag("player_external_subtitle_text")
+                )
+            }
         }
 
         if (isBuffering && playbackErrorMessage == null) {
@@ -1990,7 +2111,49 @@ fun PlayerScreen(
                             .align(Alignment.BottomCenter)
                     ) {
                         val safeDuration = duration.coerceAtLeast(1L)
+                        val displayPositionMs = if (isUserDraggingSlider) {
+                            (dragPreviewFraction * safeDuration).toLong().coerceIn(0L, safeDuration)
+                        } else {
+                            currentPosition.coerceIn(0L, safeDuration)
+                        }
+                        val activeFraction = if (isUserDraggingSlider) {
+                            dragPreviewFraction.coerceIn(0f, 1f)
+                        } else {
+                            (displayPositionMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
+                        }
+                        val bufferedFraction = (bufferedPosition.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
                         var isSliderFocused by remember { mutableStateOf(false) }
+
+                        // Live seek preview pill while scrubbing or holding FF/RW
+                        val activePreviewText = when {
+                            isUserDraggingSlider -> formatDuration(displayPositionMs) +
+                                if (duration > 0L) " / ${formatDuration(duration)}" else ""
+                            !seekPreviewLabel.isNullOrBlank() -> seekPreviewLabel
+                            else -> null
+                        }
+                        if (!activePreviewText.isNullOrBlank()) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 6.dp)
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(20.dp),
+                                    color = OnStreamBg.copy(alpha = 0.90f),
+                                    border = BorderStroke(1.dp, OnStreamAccent.copy(alpha = 0.75f))
+                                ) {
+                                    Text(
+                                        text = activePreviewText,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = OnStreamAccent,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+                        }
+
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1998,7 +2161,7 @@ fun PlayerScreen(
                         ) {
                             var seekBackFocused by remember { mutableStateOf(false) }
                             Surface(
-                                onClick = { seekBy(-10_000L, true) },
+                                onClick = { seekBy(-30_000L, true) },
                                 shape = RoundedCornerShape(10.dp),
                                 color = if (seekBackFocused) OnStreamAccent else OnStreamSurface.copy(alpha = 0.85f),
                                 border = BorderStroke(
@@ -2018,26 +2181,28 @@ fun PlayerScreen(
                                         seekBackFocused = it.isFocused
                                         if (it.isFocused) interactionNonce += 1
                                     }
-                                    .testTag("player_seekbar_rewind_10")
+                                    .testTag("player_seekbar_rewind_30")
                             ) {
                                 Text(
-                                    text = "-10s",
+                                    text = "-30s",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = if (seekBackFocused) OnStreamBg else OnStreamTextWhite,
                                     fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                                 )
                             }
 
                             Box(
+                                contentAlignment = Alignment.Center,
                                 modifier = Modifier
                                     .weight(1f)
+                                    .height(48.dp)
                                     .border(
                                         width = if (isSliderFocused) 2.dp else 0.dp,
                                         color = if (isSliderFocused) OnStreamAccent else Color.Transparent,
-                                        shape = RoundedCornerShape(10.dp)
+                                        shape = RoundedCornerShape(12.dp)
                                     )
-                                    .padding(horizontal = 4.dp)
+                                    .padding(horizontal = 8.dp)
                                     .focusRequester(seekSliderFocusRequester)
                                     .focusProperties {
                                         up = playPauseFocusRequester
@@ -2050,27 +2215,43 @@ fun PlayerScreen(
                                         if (it.hasFocus) interactionNonce += 1
                                     }
                                     .onPreviewKeyEvent { keyEvent ->
+                                        val keyCode = keyEvent.nativeKeyEvent.keyCode
+                                        if (keyEvent.type == KeyEventType.KeyUp && isSliderFocused) {
+                                            if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
+                                                keyCode == KeyEvent.KEYCODE_DPAD_RIGHT ||
+                                                keyCode == KeyEvent.KEYCODE_MEDIA_REWIND ||
+                                                keyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD
+                                            ) {
+                                                commitPendingSeek()
+                                            }
+                                            return@onPreviewKeyEvent false
+                                        }
                                         if (keyEvent.type != KeyEventType.KeyDown || !isSliderFocused) {
                                             return@onPreviewKeyEvent false
                                         }
-                                        when (keyEvent.nativeKeyEvent.keyCode) {
+                                        val repeatCount = keyEvent.nativeKeyEvent.repeatCount
+                                        when (keyCode) {
                                             KeyEvent.KEYCODE_DPAD_LEFT,
                                             KeyEvent.KEYCODE_MEDIA_REWIND -> {
-                                                seekBy(-10_000L, true)
+                                                val step = acceleratedSeekStepMs(repeatCount)
+                                                seekByWithOptions(-step, true, repeatCount > 0)
                                                 true
                                             }
                                             KeyEvent.KEYCODE_DPAD_RIGHT,
                                             KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                                                seekBy(10_000L, true)
+                                                val step = acceleratedSeekStepMs(repeatCount)
+                                                seekByWithOptions(step, true, repeatCount > 0)
                                                 true
                                             }
                                             KeyEvent.KEYCODE_DPAD_UP -> {
+                                                commitPendingSeek()
                                                 runCatching { playPauseFocusRequester.requestFocus() }
                                                 true
                                             }
                                             KeyEvent.KEYCODE_DPAD_CENTER,
                                             KeyEvent.KEYCODE_ENTER,
                                             KeyEvent.KEYCODE_SPACE -> {
+                                                commitPendingSeek()
                                                 interactionNonce += 1
                                                 if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
                                                 true
@@ -2079,19 +2260,48 @@ fun PlayerScreen(
                                         }
                                     }
                             ) {
+                                // Subtle buffered track backdrop aligned behind the slider track
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 4.dp)
+                                        .height(6.dp)
+                                        .background(OnStreamStroke.copy(alpha = 0.5f), RoundedCornerShape(99.dp))
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth(bufferedFraction)
+                                            .height(6.dp)
+                                            .background(Color.White.copy(alpha = 0.25f), RoundedCornerShape(99.dp))
+                                    )
+                                }
                                 Slider(
-                                    value = (currentPosition.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f),
+                                    value = activeFraction,
                                     onValueChange = { fraction ->
+                                        isUserDraggingSlider = true
+                                        dragPreviewFraction = fraction.coerceIn(0f, 1f)
                                         lastManualSeekAtMs = System.currentTimeMillis()
                                         interactionNonce += 1
-                                        val target = (fraction * safeDuration).toLong()
+                                        val previewTarget = (dragPreviewFraction * safeDuration).toLong()
+                                        currentPosition = previewTarget
+                                        subtitlePositionMs = previewTarget
+                                        activeSubtitleCueText = SubtitleCueParser.findActiveCueText(externalSubtitleCues, previewTarget)
+                                    },
+                                    onValueChangeFinished = {
+                                        val target = (dragPreviewFraction * safeDuration).toLong().coerceIn(0L, safeDuration)
+                                        isUserDraggingSlider = false
+                                        lastManualSeekAtMs = System.currentTimeMillis()
+                                        pendingSeekTargetMs = null
                                         exoPlayer.seekTo(target)
                                         currentPosition = target
+                                        subtitlePositionMs = target
+                                        activeSubtitleCueText = SubtitleCueParser.findActiveCueText(externalSubtitleCues, target)
+                                        interactionNonce += 1
                                     },
                                     colors = SliderDefaults.colors(
-                                        thumbColor = if (isSliderFocused) Color.White else OnStreamAccent,
+                                        thumbColor = if (isSliderFocused || isUserDraggingSlider) Color.White else OnStreamAccent,
                                         activeTrackColor = OnStreamAccent,
-                                        inactiveTrackColor = OnStreamStroke
+                                        inactiveTrackColor = Color.Transparent
                                     ),
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -2101,7 +2311,7 @@ fun PlayerScreen(
 
                             var seekForwardFocused by remember { mutableStateOf(false) }
                             Surface(
-                                onClick = { seekBy(10_000L, true) },
+                                onClick = { seekBy(30_000L, true) },
                                 shape = RoundedCornerShape(10.dp),
                                 color = if (seekForwardFocused) OnStreamAccent else OnStreamSurface.copy(alpha = 0.85f),
                                 border = BorderStroke(
@@ -2121,14 +2331,14 @@ fun PlayerScreen(
                                         seekForwardFocused = it.isFocused
                                         if (it.isFocused) interactionNonce += 1
                                     }
-                                    .testTag("player_seekbar_forward_10")
+                                    .testTag("player_seekbar_forward_30")
                             ) {
                                 Text(
-                                    text = "+10s",
+                                    text = "+30s",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = if (seekForwardFocused) OnStreamBg else OnStreamAccent,
                                     fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                                 )
                             }
                         }
@@ -2139,15 +2349,17 @@ fun PlayerScreen(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                text = formatDuration(currentPosition),
+                                text = formatDuration(displayPositionMs),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = OnStreamTextWhite
                             )
                             if (isSliderFocused) {
                                 Text(
-                                    text = "◀ -10s   OK Play/Pause   +10s ▶",
+                                    text = "◀ Hold to rewind   •   OK Play/Pause   •   Hold to forward ▶",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = OnStreamAccent
+                                    color = OnStreamAccent,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                             Text(
@@ -3085,3 +3297,24 @@ private fun formatDuration(ms: Long): String {
         String.format(java.util.Locale.US, "%02d:%02d", minutes, seconds)
     }
 }
+
+private fun acceleratedSeekStepMs(repeatCount: Int): Long = when {
+    repeatCount <= 0 -> 10_000L
+    repeatCount <= 3 -> 20_000L
+    repeatCount <= 8 -> 30_000L
+    repeatCount <= 15 -> 60_000L
+    else -> 120_000L
+}
+
+private fun formatSeekDelta(deltaMs: Long): String {
+    val sign = if (deltaMs >= 0L) "+" else "-"
+    val totalSeconds = kotlin.math.abs(deltaMs) / 1000L
+    val minutes = totalSeconds / 60L
+    val seconds = totalSeconds % 60L
+    return when {
+        minutes > 0L && seconds > 0L -> "$sign${minutes}m ${seconds}s"
+        minutes > 0L -> "$sign${minutes}m"
+        else -> "$sign${seconds}s"
+    }
+}
+
